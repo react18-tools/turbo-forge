@@ -16,7 +16,7 @@
     "incremental": true,
     "paths": {
       "@/*": ["./src/*"],
-      "fumadocs-mdx:collections/*": ["./.source/*"]
+      "@/lib/docs-collection": ["./src/lib/docs-full.ts"]
     },
     "plugins": [
       {
