@@ -157,7 +157,43 @@ const publishAliases = async () => {
         // Cleanup forge config from alias
         forge: undefined,
         files: undefined,
+        bin: undefined as Record<string, string> | string | undefined,
       };
+
+      // Handle `bin` entries by generating thin Node ESM proxy scripts that resolve
+      // and execute the canonical package's bin file.
+      if (pkgJson.bin) {
+        const binDir = path.join(distAliasesDir, "bin");
+        await mkdir(binDir, { recursive: true });
+        const binEntries: [string, string][] =
+          typeof pkgJson.bin === "string"
+            ? [[canonical.replace(/^@[^/]+\//, ""), pkgJson.bin]]
+            : Object.entries(pkgJson.bin);
+
+        const aliasBin: Record<string, string> = {};
+        for (const [binName] of binEntries) {
+          const proxyFile = `${binName}.mjs`;
+          const proxyContent = [
+            "#!/usr/bin/env node",
+            'import { createRequire } from "node:module";',
+            'import { dirname, resolve } from "node:path";',
+            'import { pathToFileURL } from "node:url";',
+            "",
+            "const require = createRequire(import.meta.url);",
+            `const pkgPath = require.resolve("${canonical}/package.json");`,
+            "const pkg = require(pkgPath);",
+            `const binRel = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.["${binName}"];`,
+            "if (!binRel) {",
+            `  throw new Error("Could not resolve bin '${binName}' from ${canonical}");`,
+            "}",
+            "await import(pathToFileURL(resolve(dirname(pkgPath), binRel)).href);",
+            "",
+          ].join("\n");
+          await atomicWrite(path.join(binDir, proxyFile), proxyContent);
+          aliasBin[binName] = `./bin/${proxyFile}`;
+        }
+        aliasPkgJson.bin = aliasBin;
+      }
 
       // 4. Generate Barrel Files & Maps
       // If original has exports, use them. Otherwise default to "." -> main
@@ -172,7 +208,7 @@ const publishAliases = async () => {
           continue;
         }
 
-        if (/.css$/.test(key)) {
+        if (/\.css$/.test(key)) {
           await atomicWrite(
             path.resolve(distAliasesDir, key),
             `@import "${canonical}/${key}";`,
@@ -198,10 +234,7 @@ const publishAliases = async () => {
         // e.g. canonical/utils or just canonical
         const canonicalImport = subpath ? `${canonical}/${subpath}` : canonical;
 
-        const fileContent = [
-          `export * from "${canonicalImport}";`,
-          `export { default } from "${canonicalImport}";`,
-        ].join("\n");
+        const fileContent = `export * from "${canonicalImport}";\n`;
 
         const fileName = "index.mjs";
         const dtsFileName = "index.d.mts";
@@ -213,10 +246,14 @@ const publishAliases = async () => {
 
         // Update Alias Package JSON exports
         if (!aliasPkgJson.exports) aliasPkgJson.exports = {};
+        const entryRel = subpath ? `./${subpath}/${fileName}` : `./${fileName}`;
+        const dtsRel = subpath
+          ? `./${subpath}/${dtsFileName}`
+          : `./${dtsFileName}`;
         aliasPkgJson.exports[key] = {
-          import: `./${[subpath, fileName].join("/")}`.replace(/\/+/, "/"),
-          types: `./${[subpath, dtsFileName].join("/")}`.replace(/\/+/, "/"),
-          default: `./${[subpath, fileName].join("/")}`.replace(/\/+/, "/"),
+          import: entryRel,
+          types: dtsRel,
+          default: entryRel,
         };
       }
 
