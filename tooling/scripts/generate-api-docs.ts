@@ -10,6 +10,7 @@ import {
   stat,
 } from "node:fs/promises";
 import path from "node:path";
+import { Application } from "typedoc";
 import {
   atomicWrite,
   createLimiter,
@@ -23,6 +24,19 @@ const limit = createLimiter(4);
 const PACKAGES_DIR = "packages";
 const DOCS_ROOT = "apps/web/content/docs";
 
+interface PackageDocTarget {
+  pkgDir: string;
+  pkgPath: string;
+  pkgJson: any;
+  entry: string;
+  outDir: string;
+}
+
+const normalizeEntryPath = (filePath: string) => {
+  const normalized = path.resolve(filePath).replaceAll("\\", "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+};
+
 await mkdir(DOCS_ROOT, { recursive: true });
 
 const PKG_DOC_DIRS = (await readdir(PACKAGES_DIR, { withFileTypes: true }))
@@ -31,7 +45,9 @@ const PKG_DOC_DIRS = (await readdir(PACKAGES_DIR, { withFileTypes: true }))
 
 console.log("dirs------------", PKG_DOC_DIRS);
 
-// Generate new docs
+const targets: PackageDocTarget[] = [];
+const targetByEntry = new Map<string, PackageDocTarget>();
+
 for (const pkgDir of PKG_DOC_DIRS) {
   const pkgPath = path.join(PACKAGES_DIR, pkgDir);
   const pkgJsonPath = path.join(pkgPath, "package.json");
@@ -45,95 +61,131 @@ for (const pkgDir of PKG_DOC_DIRS) {
   const pkgJson = (await readJson(pkgJsonPath)) as any;
   const major = pkgJson.version.split(".")[0];
   const outDir = path.join(DOCS_ROOT, pkgDir, `v${major}`, "api");
-
-  console.log(
-    `Generating docs for ${pkgJson.name}@${pkgJson.version} in ${outDir}`,
-  );
-
-  execFileSync(
-    process.execPath,
-    [
-      "node_modules/typedoc/bin/typedoc",
-      "--options",
-      "typedoc.base.config.ts",
-      "--tsconfig",
-      "tsconfig.docs.json",
-      "--entryPoints",
-      entry,
-      "--out",
-      outDir,
-    ],
-    { stdio: "inherit" },
-  );
-
-  await copyFile(
-    path.join(pkgPath, "README.md"),
-    path.join(outDir, "..", "overview.mdx"),
-  );
-
-  // Copy reference docs
-  try {
-    const customDocsDir = path.join(pkgPath, "docs");
-    if ((await stat(customDocsDir)).isDirectory()) {
-      await cp(customDocsDir, path.resolve(outDir, ".."), {
-        recursive: true,
-      });
-    }
-  } catch {
-    // Ignore
-  }
-
-  const rootMetaFilePath = path.join(DOCS_ROOT, pkgDir, "meta.json");
-  const description = pkgJson.forge?.description || pkgJson.description;
-  const tagLine = pkgJson.forge?.tagLine || pkgJson.description;
-  const icon = pkgJson.forge?.icon || (pkgJson.bin ? "Terminal" : "FileCode");
-  const pages = await readdir(path.join(DOCS_ROOT, pkgDir)).then((dirs) =>
-    dirs
-      .filter((dir) => /^v\d+$/.test(dir))
-      .toSorted((a, b) => parseInt(b.slice(1), 10) - parseInt(a.slice(1), 10)),
-  );
-
-  const versionMetaPath = path.join(outDir, "..", "meta.json");
-  let customVersionMeta: Record<string, unknown> = {};
-  try {
-    customVersionMeta =
-      (await readJson<Record<string, unknown>>(versionMetaPath)) || {};
-  } catch {
-    // No custom meta.json provided in packages/<pkg>/docs
-  }
-
-  await Promise.all([
-    atomicWrite(
-      rootMetaFilePath,
-      JSON.stringify(
-        {
-          title: pkgJson.name,
-          description,
-          tagLine,
-          lastModified: new Date().toISOString(),
-          version: pkgJson.version,
-          root: true,
-          icon,
-          pages,
-        },
-        null,
-        2,
-      ),
-    ),
-    atomicWrite(
-      versionMetaPath,
-      JSON.stringify(
-        {
-          title: `Version ${pkgJson.version}`,
-          description: tagLine,
-          ...customVersionMeta, // Preserves custom "pages" array, titles, and icons from packages/<pkg>/docs/meta.json
-        },
-        null,
-        2,
-      ),
-    ),
-  ]);
+  const target: PackageDocTarget = { pkgDir, pkgPath, pkgJson, entry, outDir };
+  targets.push(target);
+  targetByEntry.set(normalizeEntryPath(entry), target);
 }
+
+// Generate API docs using a single shared TypeScript program and TypeDoc instance
+if (targets.length > 0) {
+  const app = await Application.bootstrapWithPlugins({
+    options: "typedoc.base.config.ts",
+    tsconfig: "tsconfig.docs.json",
+    entryPointStrategy: "resolve",
+    entryPoints: targets.map((t) => t.entry),
+  });
+
+  const entries = app.getEntryPoints();
+  if (!entries?.length || new Set(entries.map((e) => e.program)).size !== 1) {
+    throw new Error("Expected entries from one program");
+  }
+
+  // Keep sequential because TypeDoc's options and renderer are shared
+  for (const entry of entries) {
+    const file = entry.sourceFile.fileName;
+    const target = targetByEntry.get(normalizeEntryPath(file));
+    if (!target) {
+      throw new Error(`No output directory mapped for entry: ${file}`);
+    }
+
+    console.log(
+      `Generating docs for ${target.pkgJson.name}@${target.pkgJson.version} in ${target.outDir}`,
+    );
+
+    app.options.setValue("entryPoints", [file]);
+    app.options.setValue("out", target.outDir);
+    await app.initializeRepositories([entry]);
+    const project = app.converter.convert([entry]);
+    app.validate(project);
+    if (app.logger.hasErrors()) {
+      throw new Error(`TypeDoc validation failed for ${file}`);
+    }
+    await app.generateOutputs(project);
+    if (app.logger.hasErrors()) {
+      throw new Error(`TypeDoc output generation failed for ${file}`);
+    }
+  }
+}
+
+// Copy READMEs, custom docs, and write metadata
+await Promise.all(
+  targets.map((target) =>
+    limit(async () => {
+      const { pkgDir, pkgPath, pkgJson, outDir } = target;
+
+      await copyFile(
+        path.join(pkgPath, "README.md"),
+        path.join(outDir, "..", "overview.mdx"),
+      );
+
+      // Copy reference docs
+      try {
+        const customDocsDir = path.join(pkgPath, "docs");
+        if ((await stat(customDocsDir)).isDirectory()) {
+          await cp(customDocsDir, path.resolve(outDir, ".."), {
+            recursive: true,
+          });
+        }
+      } catch {
+        // Ignore
+      }
+
+      const rootMetaFilePath = path.join(DOCS_ROOT, pkgDir, "meta.json");
+      const description = pkgJson.forge?.description || pkgJson.description;
+      const tagLine = pkgJson.forge?.tagLine || pkgJson.description;
+      const icon =
+        pkgJson.forge?.icon || (pkgJson.bin ? "Terminal" : "FileCode");
+      const pages = await readdir(path.join(DOCS_ROOT, pkgDir)).then((dirs) =>
+        dirs
+          .filter((dir) => /^v\d+$/.test(dir))
+          .toSorted(
+            (a, b) => parseInt(b.slice(1), 10) - parseInt(a.slice(1), 10),
+          ),
+      );
+
+      const versionMetaPath = path.join(outDir, "..", "meta.json");
+      let customVersionMeta: Record<string, unknown> = {};
+      try {
+        customVersionMeta =
+          (await readJson<Record<string, unknown>>(versionMetaPath)) || {};
+      } catch {
+        // No custom meta.json provided in packages/<pkg>/docs
+      }
+
+      await Promise.all([
+        atomicWrite(
+          rootMetaFilePath,
+          JSON.stringify(
+            {
+              title: pkgJson.name,
+              description,
+              tagLine,
+              lastModified: new Date().toISOString(),
+              version: pkgJson.version,
+              root: true,
+              icon,
+              pages,
+            },
+            null,
+            2,
+          ),
+        ),
+        atomicWrite(
+          versionMetaPath,
+          JSON.stringify(
+            {
+              title: `Version ${pkgJson.version}`,
+              description: tagLine,
+              ...customVersionMeta, // Preserves custom "pages" array, titles, and icons from packages/<pkg>/docs/meta.json
+            },
+            null,
+            2,
+          ),
+        ),
+      ]);
+    }),
+  ),
+);
 
 // copy banner image
 try {
