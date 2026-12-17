@@ -46,7 +46,7 @@
     "jscpd": "^5.4.3",
     "plop": "^4.0.5",
     "sharp": "^0.35.6",
-    "turbo": "^2.11.14",
+    "turbo": "^2.11.15",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.14.1",
     "vitest": "^5.1.2"

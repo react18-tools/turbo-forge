@@ -4,6 +4,7 @@ import { DocsLayout } from "fumadocs-ui/layouts/docs";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import dynamicIconImports from "lucide-react/dynamicIconImports";
 import type { ReactNode } from "react";
+import { StaticSearchDialog } from "@/components/static-search-dialog";
 import { baseOptions } from "@/lib/layout.shared";
 import { DEFAULT_PKG_DIR, source } from "@/lib/source";
 
@@ -61,7 +62,7 @@ const Layout = async ({ children }: { children: ReactNode }) => {
   const toggleOptions = await getRootToggleOptions();
 
   return (
-    <RootProvider search={{ options: { type: "static" } }}>
+    <RootProvider search={{ SearchDialog: StaticSearchDialog }}>
       <DocsLayout tree={sourceTree} {...baseOptions()} tabs={toggleOptions}>
         {children}
       </DocsLayout>
